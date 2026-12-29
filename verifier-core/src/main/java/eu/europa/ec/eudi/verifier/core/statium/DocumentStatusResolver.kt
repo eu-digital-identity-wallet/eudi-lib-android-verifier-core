@@ -20,7 +20,9 @@ import eu.europa.ec.eudi.statium.Status
 import eu.europa.ec.eudi.statium.VerifyStatusListTokenJwtSignature
 import eu.europa.ec.eudi.verifier.core.response.DeviceResponse
 import io.ktor.client.HttpClient
+import io.ktor.client.plugins.HttpTimeout
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * Interface for resolving the status of documentsClaims in a device response.
@@ -39,23 +41,50 @@ interface DocumentStatusResolver {
      * 3. Retrieving and validating status list tokens
      * 4. Determining the current status for each document
      *
+     * The documents are checked concurrently, at most 8 at the same time; further documents wait
+     * for their turn. A status list that does not answer fails only the result of its own document.
+     *
+     * The results are returned when all checks have ended. The time limit for each status list is
+     * set in the HTTP client; the default HTTP client has a request and a socket timeout of
+     * 30 seconds. With the Android engine of ktor, set both: a status list that stops in the middle
+     * of its answer is ended by the socket timeout only.
+     *
      * @param response The device response containing documentsClaims whose status needs to be resolved
-     * @return A list of [Result] objects containing the [Status] of each document or an error
+     * @return A list of [Result] objects containing the [Status] of each document or an error,
+     * in the order of the documents in the response
      */
     suspend fun resolveStatus(response: DeviceResponse): List<Result<Status>>
+
+    /**
+     * Resolves the status of a single document in the given device response.
+     *
+     * Only the status list of this document is contacted. Use this to leave out documents whose
+     * status list should not be contacted, e.g. because their issuer is not trusted.
+     *
+     * The default implementation contacts no status list and returns a failure with an
+     * [UnsupportedOperationException], so that existing implementations of this interface still compile.
+     *
+     * @param response The device response containing the document
+     * @param documentIndex The index of the document in the documents of the response
+     * @return A [Result] containing the [Status] of the document or an error
+     * @throws IllegalArgumentException if the response has no document at [documentIndex]
+     */
+    suspend fun resolveStatus(response: DeviceResponse, documentIndex: Int): Result<Status> =
+        Result.failure(UnsupportedOperationException("Resolving a single document is not supported"))
 
     companion object {
 
         /**
          * Creates an instance of [DocumentStatusResolver]
          *
-         * @param ktorHttpClient an [HttpClient] instance
-         * @param verifySignature a function to verify the status list token signature
+         * @param ktorHttpClient an [HttpClient] instance; its timeouts limit the time for each status list
+         * @param verifySignature a function to verify the status list token signature; it can be
+         * called for several documents at the same time
          * @param allowedClockSkew the allowed clock skew for the verification
          */
         operator fun invoke(
             verifySignature: VerifyStatusListTokenJwtSignature,
-            ktorHttpClient: HttpClient = HttpClient(),
+            ktorHttpClient: HttpClient = defaultHttpClient(),
             allowedClockSkew: Duration = Duration.ZERO,
         ): DocumentStatusResolver {
             return DocumentStatusResolverImpl(
@@ -74,6 +103,14 @@ interface DocumentStatusResolver {
         operator fun invoke(block: Builder.() -> Unit): DocumentStatusResolver {
             return Builder().apply(block).build()
         }
+
+        private fun defaultHttpClient() = HttpClient {
+            install(HttpTimeout) {
+                requestTimeoutMillis = 30.seconds.inWholeMilliseconds
+                // the Android engine blocks while it reads, only the socket timeout ends that
+                socketTimeoutMillis = 30.seconds.inWholeMilliseconds
+            }
+        }
     }
 
     /**
@@ -81,7 +118,7 @@ interface DocumentStatusResolver {
      * It allows to set the parameters for the resolver; it builds a [DocumentStatusResolverImpl]
      *
      * @property verifySignature a function to verify the status list token signature; default is [VerifyStatusListTokenSignature.x5c]
-     * @property ktorHttpClient an [HttpClient] instance; default is [HttpClient]
+     * @property ktorHttpClient an [HttpClient] instance; default is an [HttpClient] with a request and a socket timeout of 30 seconds
      * @property allowedClockSkew the allowed clock skew for the verification; default is [Duration.ZERO]
      * @property extractor an instance of [StatusReferenceExtractor] to extract the status reference from the document; default is [DefaultStatusReferenceExtractor]
      */
@@ -90,7 +127,7 @@ interface DocumentStatusResolver {
         var verifySignature: VerifyStatusListTokenJwtSignature = VerifyStatusListTokenJwtSignature { _, _ ->
             Result.success(Unit)
         }
-        var ktorHttpClient: HttpClient = HttpClient()
+        var ktorHttpClient: HttpClient = defaultHttpClient()
         var allowedClockSkew: Duration = Duration.ZERO
 
         /**
@@ -104,7 +141,7 @@ interface DocumentStatusResolver {
 
         /**
          * Sets the instance of [HttpClient]
-         * @param ktorHttpClient an [HttpClient] instance
+         * @param ktorHttpClient an [HttpClient] instance; its timeouts limit the time for each status list
          * @return the builder instance
          */
         fun withKtorHttpClient(ktorHttpClient: HttpClient) = apply {

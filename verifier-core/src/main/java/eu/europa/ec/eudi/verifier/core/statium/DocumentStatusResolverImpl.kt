@@ -26,6 +26,10 @@ import eu.europa.ec.eudi.statium.VerifyStatusListTokenJwtSignature
 import eu.europa.ec.eudi.verifier.core.response.DeviceResponse
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlin.time.Clock
 import org.multipaz.cbor.Cbor
@@ -43,6 +47,7 @@ import kotlin.time.Duration
  * - Handles HTTP requests to status list endpoints
  * - Processes status information according to the status list specification
  * - Accounts for clock skew in time-based validations
+ * - Checks the documents of a response concurrently
  *
  * @param verifySignature A function to verify status list token signatures
  * @param allowedClockSkew The maximum time difference allowed between local and server clocks
@@ -62,44 +67,82 @@ class DocumentStatusResolverImpl(
      */
     override suspend fun resolveStatus(response: DeviceResponse): List<Result<Status>> {
         return withContext(Dispatchers.IO) {
-            // Extract the "documents" field from the CBOR-encoded response
-            // This contains an array of document entries in the mDL format
-            val documents = Cbor.decode(response.deviceResponseBytes)
-                .asMap[Tstr("documents")]
-                ?: throw IllegalArgumentException("Invalid device response: missing 'documents' field")
+            // The other party chooses the number of documents, so limit the open connections
+            val permits = Semaphore(MAX_CONCURRENT_CHECKS)
+            issuerAuthList(response)
+                .map { issuerAuth -> async { permits.withPermit { resolveStatus(issuerAuth) } } }
+                .awaitAll()
+        }
+    }
 
-            // Extract issuerAuth bytes from each document
-            // The issuerAuth field contains the signed COSE data from the document issuer
-            // which includes status reference information
-            val issuerAuthList = documents.asArray.map { document ->
-                document.asMap[Tstr("issuerSigned")]
-                    ?.asMap?.get(Tstr("issuerAuth"))
-                    ?: throw IllegalArgumentException("Invalid device response: missing 'issuerAuth' in document")
+    /**
+     * Resolves the status of a single document in the given device response.
+     *
+     * @param response The device response containing CBOR-encoded document data
+     * @param documentIndex The index of the document in the documents of the response
+     * @return A [Result] with the resolved status of the document
+     */
+    override suspend fun resolveStatus(
+        response: DeviceResponse,
+        documentIndex: Int
+    ): Result<Status> {
+        return withContext(Dispatchers.IO) {
+            val issuerAuth = issuerAuthList(response).getOrNull(documentIndex)
+            requireNotNull(issuerAuth) {
+                "Invalid document index: $documentIndex"
             }
+            resolveStatus(issuerAuth)
+        }
+    }
 
-            // For each status reference, retrieve and verify the current status
-            issuerAuthList.map { issuerAuth ->
-                runCatching {
-                    // Parse each issuerAuth to extract status references
-                    // Status references contain the URI and index needed to check document status
-                    val statusReference = statusReferenceFromIssuerAuth(issuerAuth)
+    /**
+     * Extracts the issuerAuth of each document in the given device response.
+     *
+     * @param response The device response containing CBOR-encoded document data
+     * @return The issuerAuth of each document, in the order of the documents
+     * @throws IllegalArgumentException if the documents or an issuerAuth are missing
+     */
+    private fun issuerAuthList(response: DeviceResponse): List<DataItem> {
+        // Extract the "documents" field from the CBOR-encoded response
+        // This contains an array of document entries in the mDL format
+        val documents = Cbor.decode(response.deviceResponseBytes)
+            .asMap[Tstr("documents")]
+            ?: throw IllegalArgumentException("Invalid device response: missing 'documents' field")
 
-                    // Create a JWT-based status list token retriever with verification capability
-                    val getStatusListToken = GetStatusListToken.usingJwt(
-                        clock = Clock.System,
-                        httpClient = ktorHttpClient,
-                        verifyStatusListTokenSignature = verifySignature,
-                        allowedClockSkew = allowedClockSkew,
-                    )
+        // Extract issuerAuth bytes from each document
+        // The issuerAuth field contains the signed COSE data from the document issuer
+        // which includes status reference information
+        return documents.asArray.map { document ->
+            document.asMap[Tstr("issuerSigned")]
+                ?.asMap?.get(Tstr("issuerAuth"))
+                ?: throw IllegalArgumentException("Invalid device response: missing 'issuerAuth' in document")
+        }
+    }
 
-                    // Retrieve and validate the current status using the GetStatus utility
-                    // This will fetch the status list token from the reference URI,
-                    // verify its signature, and check the status at the specified index
-                    with(GetStatus(getStatusListToken)) {
-                        statusReference.currentStatus().getOrThrow()
-                    }
-                }
-            }
+    /**
+     * Retrieves and verifies the current status of one document.
+     *
+     * @param issuerAuth The issuerAuth of the document
+     * @return The status of the document or an error
+     */
+    private suspend fun resolveStatus(issuerAuth: DataItem): Result<Status> = runCatching {
+        // Parse each issuerAuth to extract status references
+        // Status references contain the URI and index needed to check document status
+        val statusReference = statusReferenceFromIssuerAuth(issuerAuth)
+
+        // Create a JWT-based status list token retriever with verification capability
+        val getStatusListToken = GetStatusListToken.usingJwt(
+            clock = Clock.System,
+            httpClient = ktorHttpClient,
+            verifyStatusListTokenSignature = verifySignature,
+            allowedClockSkew = allowedClockSkew,
+        )
+
+        // Retrieve and validate the current status using the GetStatus utility
+        // This will fetch the status list token from the reference URI,
+        // verify its signature, and check the status at the specified index
+        with(GetStatus(getStatusListToken)) {
+            statusReference.currentStatus().getOrThrow()
         }
     }
 
@@ -134,5 +177,12 @@ class DocumentStatusResolverImpl(
             uri = uri,
             index = StatusIndex(idx),
         )
+    }
+
+    private companion object {
+        /**
+         * Number of documents of one response that are checked at the same time
+         */
+        const val MAX_CONCURRENT_CHECKS = 8
     }
 }
