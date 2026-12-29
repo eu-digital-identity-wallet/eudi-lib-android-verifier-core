@@ -133,6 +133,7 @@ dependencies {
     testImplementation(libs.mockk)
     testImplementation(libs.json)
     testImplementation(libs.kotlin.coroutines.test)
+    testImplementation(libs.ktor.client.mock)
 }
 
 // Dokka generation

@@ -309,8 +309,18 @@ transferManager.addListener { event ->
             }
 
             // Call suspend function resolveStatus within a Coroutine to retrieve a List of Document Status(Valid, Invalid or Suspended)
+            // The documents are checked concurrently, a status list that does not answer fails after 30 seconds by default
             runBlocking {
                 val revocationStatus = eudiVerifier.resolveStatus(response)
+            }
+
+            // Or resolve the status of a single document, e.g. to contact only the status lists of trusted documents
+            runBlocking {
+                response.deviceResponse.documents.forEachIndexed { index, doc ->
+                    if (eudiVerifier.isDocumentTrusted(doc).isTrusted) {
+                        val revocationStatus = eudiVerifier.resolveStatus(response, index)
+                    }
+                }
             }
 
             // structured objects to access display data
